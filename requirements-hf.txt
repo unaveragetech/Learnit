@@ -1,0 +1,4 @@
+# Only needed for the Hugging Face causal-LM student (--hf-model).
+# The core loop runs on numpy alone (see requirements.txt).
+torch>=2.3
+transformers>=4.41

@@ -1,0 +1,220 @@
+# Learnit
+
+Self-taught students, measured honestly.
+
+Learnit runs a teaching loop: student models answer multiple-choice
+questions, teachers vote on the questions each student got wrong, the
+student retrains **only on those teacher-corrected failures**, and
+progress is measured on a **held-out set the student never trains on**.
+Multiple students with different profiles learn side by side, every
+attempt is logged to a SQLite memory, and a leaderboard plus a
+head-to-head competition phase rank them on held-out accuracy.
+
+Built and maintained by Jesse.
+
+## The loop
+
+```
+                 +-------------------+
+                 |  train questions  |   (procedural tasks or your JSONL)
+                 +---------+---------+
+                           |
+   generation 0: baseline  v
+                 +-------------------+      failures only
+                 | student answers   | ------------------+
+                 +-------------------+                   v
+                           ^                  +---------------------+
+                           |                  | teachers vote       |
+                 +-------------------+        | (oracle + optional  |
+                 | retrain on        | <----- |  LLM teacher,       |
+                 | corrected failures|        |  letter-normalised) |
+                 +-------------------+        +---------------------+
+                           |
+                 +-------------------+      never trained on,
+                 | held-out accuracy |      never used for
+                 | (headline metric) |      early stopping either
+                 +-------------------+
+```
+
+Early stopping uses train accuracy, so the held-out set is not used for
+model selection. Reflection is structured: each error is categorised
+(`wrong_operation`, `off_by_one`, `sign_error`, `parity_error`,
+`sequence_step_error`, `magnitude_error`, ...) using the verified answer
+and worked solution, and stored with its rationale in the memory DB.
+
+## Quickstart (core, NumPy only)
+
+```bash
+pip install -r requirements.txt
+python -m learnit --seed 42 --generations 5
+# or, using the original filename:
+python learnit.py --seed 42 --generations 5
+```
+
+Outputs land in `outputs/`: `results.json`, `leaderboard.json`,
+`student_profiles.json`, `accuracy_history.csv`, `student_memory.db`
+(SQLite log of every attempt and teacher vote), and
+`accuracy_plot.png` if matplotlib is installed (it degrades gracefully
+without it; the CSV is always written).
+
+Useful flags: `--students 1-3`, `--train-size`, `--heldout-size`,
+`--threshold` (early-stop train accuracy), `--dataset PATH` (custom
+JSONL, below), `--hf-model MODEL_ID`, `--save-checkpoints` (off by
+default — no full model dump every generation).
+
+### Measured smoke run
+
+Real output from this code, fixed seed, oracle teacher only:
+
+```
+$ python -m learnit --seed 42 --generations 5 --train-size 270 --heldout-size 135
+train=270 heldout=135 seed=42 teachers=['oracle'] students=['ada-linear', 'babbage-mlp', 'curie-coarse']
+
+ada-linear:    gen 0 heldout=0.222 -> gen 1 heldout=0.978 (198 corrections, early-stopped)
+babbage-mlp:   gen 0 heldout=0.081 -> gen 1 heldout=0.985 (234 corrections, early-stopped)
+curie-coarse:  gen 0 heldout=0.370 -> gen 5 heldout=0.948 (best 0.970 at gen 4)
+
+Runtime 4.4s for the loop on a small CPU VM.
+```
+
+Chance is 0.25. Held-out questions were never trained on; training used
+only teacher-corrected failures from the 270-question train split.
+
+Honest scope of that result: the NumPy students score each choice from
+engineered relation features (closeness of the choice to x+y, x-y, x*y,
+the next sequence term, parity, relative magnitude, ...), interacted
+with the task kind. They must learn *which relation each kind of
+question asks for*, starting from random weights. That proves the
+teaching loop end to end — disjoint splits, correction-only training,
+held-out measurement — it does not prove language-model ability. For
+that, use the Hugging Face student below.
+
+## Tasks and custom data
+
+Built-in tasks are procedurally generated and verifiable, each with a
+worked solution: addition, subtraction, multiplication, arithmetic
+sequences, even / multiple-of-3, greater-than, largest, smallest.
+Train and held-out splits are deduplicated before splitting, so no
+question appears in both.
+
+Bring real data as JSONL, one object per line:
+
+```json
+{"question": "What is 2 + 2?", "choices": ["3", "4", "5", "6"], "answer": "B", "explanation": "2 + 2 = 4."}
+```
+
+`answer` may be a letter, a 0-based index, or the exact choice text.
+Exact duplicates are dropped so they cannot leak across splits.
+
+```bash
+python -m learnit --dataset my_questions.jsonl --train-size 800 --heldout-size 200
+```
+
+## Teachers
+
+1. **Oracle teacher** (always on): ground truth plus the worked
+   solution. Corrections are checkable, not another model's opinion.
+2. **LLM teacher** (optional): any OpenAI-compatible chat endpoint,
+   configured purely by environment variables, called once per failed
+   question. Its reply is normalised to a choice letter before voting.
+
+```bash
+export LEARNIT_TEACHER_BASE_URL="https://your-provider.example/v1"
+export LEARNIT_TEACHER_API_KEY="..."
+export LEARNIT_TEACHER_MODEL="your-model-id"
+python -m learnit
+```
+
+Voting is majority over normalised letters; ties go to the earliest
+teacher (the oracle is listed first), and every split vote is logged as
+a disagreement in the memory DB. If the env vars are unset, the LLM
+teacher is simply absent and the run proceeds with the oracle alone.
+Use `--no-llm-teacher` to ignore them explicitly.
+
+## Hugging Face student (real LLM self-teaching)
+
+Adds a causal-LM student that answers by comparing the A/B/C/D token
+logits (not by generating text), and fine-tunes with label masking so
+loss lands only on the answer letter of teacher-corrected failures.
+Pad-token handling is explicit, imports are lazy (the core runs without
+torch), and checkpoints are saved only with `--save-checkpoints`.
+
+```bash
+pip install -r requirements-hf.txt
+python -m learnit --students 1 --hf-model EleutherAI/gpt-neo-125M \
+    --dataset my_questions.jsonl --train-size 800 --heldout-size 200 \
+    --generations 3 --save-checkpoints
+```
+
+On Colab: clone the repo, `pip install -r requirements-hf.txt`, pick a
+GPU runtime, and run the same command with a model that fits your GPU.
+Start small (125M-1B) — the loop fine-tunes on failures every
+generation, so model size is paid for repeatedly.
+
+Status: this path is **unverified on the development VM** (no torch,
+~1 GiB free RAM). Its pure logic — prompt formatting, letter parsing,
+label masking, logit choice — is unit-tested with fakes; the model
+training code itself has not been executed here. Treat first runs as a
+smoke test and watch the held-out numbers before trusting them.
+
+## Students and profiles
+
+| Student | Architecture | Profile knobs that actually do something |
+| --- | --- | --- |
+| `ada-linear` | linear choice scorer | full feature view, lr 0.5, 40 epochs |
+| `babbage-mlp` | small MLP scorer | full feature view, lr 0.3, 60 epochs |
+| `curie-coarse` | linear choice scorer | relations-only view, lr 0.5, 40 epochs |
+
+Profiles keep the original style/tone/strategy fields, but each now
+maps to a real setting (feature view, learning rate, epochs).
+
+## Project layout
+
+```
+learnit.py                  entry-point shim (original filename)
+learnit/
+  tasks.py                  procedural tasks, splits, JSONL loader
+  teachers.py               oracle + LLM teacher, voting
+  reflection.py             error categorisation
+  memory.py                 SQLite attempt/vote log
+  engine.py                 the teaching loop, leaderboard, competition
+  cli.py                    command-line interface
+  students/
+    base.py                 common student interface + profiles
+    numpy_student.py        NumPy linear/MLP students (runnable proof)
+    hf_student.py           Hugging Face causal-LM student (lazy imports)
+tests/test_learnit.py       18 unit tests, stdlib unittest
+```
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Covers split disjointness, JSONL loading/dedup, teacher voting and
+letter parsing, reflection categories, NumPy student learning,
+Hugging Face pure-logic helpers, and a full engine run.
+
+## What changed from the original script
+
+The first version had the right shape and none of the measurement:
+fake questions with random answers, random "local teachers", two large
+teacher models reloaded per failed question, voting over unnormalised
+strings, reflection as a length check, and retraining on the same test
+set it evaluated on. This rebuild keeps the concept — multi-student,
+multi-teacher voting, reflective retraining on failures, profiles,
+memory, leaderboard, competition — and makes every number in it mean
+something.
+
+## Limitations
+
+- Procedural tasks are a starting domain, not a benchmark. Real claims
+  need real data via `--dataset`.
+- NumPy students use engineered features (see above); they validate
+  the loop, not LLM learning.
+- The HF student path is unverified on the development VM (see above).
+- Failure-only training can oscillate: fixing one error class can
+  disturb another, which is why held-out accuracy is reported per
+  generation rather than only at the end.
+- No license file yet.

@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+outputs/
+*.db
+*.png
+*.npz
+checkpoints/
+*-final/
