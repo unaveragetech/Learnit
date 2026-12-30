@@ -4,7 +4,8 @@ Every generated question has exactly one correct choice and a worked
 solution, so a teacher correction is checkable ground truth rather than
 another model's opinion. Train and held-out splits are disjoint by
 construction: questions are deduplicated on (text, choices) before the
-split, and the engine only ever trains on failures from the train split.
+split, and the engine only ever trains on the fit part of the train
+split (failures plus replay); validation is for checkpoint selection.
 """
 
 from __future__ import annotations
@@ -215,6 +216,39 @@ def make_splits(train_size: int, heldout_size: int,
                 seed: int) -> tuple[list[Question], list[Question]]:
     return split_pool(generate_pool(train_size + heldout_size, seed),
                       train_size, heldout_size, seed)
+
+
+def val_size_for(train_size: int, val_fraction: float) -> int:
+    """Validation size carved from a train pool of ``train_size``."""
+    if not 0.0 <= val_fraction < 1.0:
+        raise ValueError("val_fraction must be in [0, 1)")
+    if val_fraction == 0.0 or train_size == 0:
+        return 0
+    # Keep at least one fit and one validation question when possible.
+    return max(1, min(train_size - 1, round(train_size * val_fraction)))
+
+
+def split_train_val(train: list[Question], val_fraction: float = 0.2,
+                    seed: int = 42) -> tuple[list[Question], list[Question]]:
+    """Carve a validation split out of the train pool only.
+
+    The held-out set is never involved: corrections come from fit-split
+    failures and the validation split is used only to select which
+    generation's checkpoint to keep. Deterministic given ``seed``; the
+    two splits are disjoint by construction.
+    """
+    val_size = val_size_for(len(train), val_fraction)
+    if val_size == 0:
+        return list(train), []
+    rng = random.Random(seed + 104729)
+    shuffled = list(train)
+    rng.shuffle(shuffled)
+    val = shuffled[:val_size]
+    fit = shuffled[val_size:]
+    overlap = {q.key() for q in fit} & {q.key() for q in val}
+    if overlap:
+        raise AssertionError(f"fit/val overlap: {len(overlap)} questions")
+    return fit, val
 
 
 def load_jsonl(path: str | Path) -> list[Question]:

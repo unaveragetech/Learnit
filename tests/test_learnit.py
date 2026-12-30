@@ -5,6 +5,7 @@ Run: python -m unittest discover -s tests -v
 
 import json
 import os
+import random
 import sys
 import tempfile
 import unittest
@@ -13,18 +14,29 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from learnit import engine
+from learnit.cli import build_parser
 from learnit.memory import Memory
 from learnit.reflection import reflect
 from learnit.students import default_students
-from learnit.students.base import StudentProfile
+from learnit.students.base import Student, StudentProfile
 from learnit.students.hf_student import (
+    HFStudent,
     build_labels,
     choose_from_logits,
+    clone_state_dict,
     format_prompt,
     format_training_text,
+    restore_state_dict,
 )
 from learnit.students.numpy_student import NumpyStudent
-from learnit.tasks import Question, generate_pool, load_jsonl, make_splits
+from learnit.tasks import (
+    Question,
+    generate_pool,
+    load_jsonl,
+    make_splits,
+    split_train_val,
+    val_size_for,
+)
 from learnit.teachers import (
     LLMTeacher,
     OracleTeacher,
@@ -212,6 +224,242 @@ class TestEngine(unittest.TestCase):
             self.assertGreater(gens[-1]["heldout_accuracy"],
                                gens[0]["heldout_accuracy"])
         self.assertEqual(len(summary["competition"]), 1)
+
+
+class TestValSplitAndReplay(unittest.TestCase):
+    def test_val_carved_from_train_only_and_disjoint(self):
+        train, heldout = make_splits(270, 135, seed=42)
+        fit, val = split_train_val(train, 0.2, seed=42)
+        self.assertEqual((len(fit), len(val)), (216, 54))
+        fit_keys = {q.key() for q in fit}
+        val_keys = {q.key() for q in val}
+        heldout_keys = {q.key() for q in heldout}
+        self.assertFalse(fit_keys & val_keys)
+        self.assertFalse(val_keys & heldout_keys)
+        self.assertFalse(fit_keys & heldout_keys)
+        self.assertEqual(fit_keys | val_keys, {q.key() for q in train})
+
+    def test_val_split_deterministic_and_zero_fraction(self):
+        train, _ = make_splits(90, 45, seed=42)
+        fit_a, val_a = split_train_val(train, 0.2, seed=7)
+        fit_b, val_b = split_train_val(train, 0.2, seed=7)
+        self.assertEqual([q.key() for q in val_a], [q.key() for q in val_b])
+        self.assertEqual([q.key() for q in fit_a], [q.key() for q in fit_b])
+        fit, val = split_train_val(train, 0.0, seed=7)
+        self.assertEqual((len(fit), len(val)), (90, 0))
+        self.assertEqual(val_size_for(270, 0.2), 54)
+        with self.assertRaises(ValueError):
+            split_train_val(train, 1.0, seed=7)
+
+    def _questions(self, prefix, n, answer=0):
+        return [Question(f"{prefix} {i}?", ["a", "b", "c", "d"], answer,
+                         "because", "custom", {}, f"{prefix}-{i}")
+                for i in range(n)]
+
+    def test_replay_counts_ratio_and_cap(self):
+        corrections = [(q, q.answer) for q in self._questions("fail", 10)]
+        correct = self._questions("ok", 6)
+        training, replay = engine.build_training_set(
+            corrections, correct, 1.0, random.Random(1))
+        self.assertEqual(replay, 6)  # capped by available correct examples
+        self.assertEqual(len(training), 16)
+        training, replay = engine.build_training_set(
+            corrections, correct, 0.5, random.Random(1))
+        self.assertEqual(replay, 5)
+        training, replay = engine.build_training_set(
+            corrections, correct, 0.0, random.Random(1))
+        self.assertEqual((replay, len(training)), (0, 10))
+        with self.assertRaises(ValueError):
+            engine.build_training_set(corrections, correct, -1.0,
+                                      random.Random(1))
+
+    def test_replay_only_correct_examples_with_verified_answers(self):
+        corrections = [(q, 2) for q in self._questions("fail", 4)]
+        correct = self._questions("ok", 4, answer=3)
+        training, replay = engine.build_training_set(
+            corrections, correct, 1.0, random.Random(3))
+        self.assertEqual(replay, 4)
+        replayed = [(q, a) for q, a in training if q.qid.startswith("ok-")]
+        self.assertEqual(len(replayed), 4)
+        for question, answer in replayed:
+            self.assertEqual(answer, question.answer)
+        # Deterministic given the same seed.
+        again, _ = engine.build_training_set(
+            corrections, correct, 1.0, random.Random(3))
+        self.assertEqual([q.qid for q, _ in training],
+                         [q.qid for q, _ in again])
+
+
+class ScriptedStudent(Student):
+    """State machine: gen 0 all wrong, gen 1 right on val/held-out but
+    still wrong on fit, gen 2+ all wrong again (oscillation)."""
+
+    def __init__(self):
+        self.profile = StudentProfile("scripted")
+        self.state = 0
+
+    def predict(self, question):
+        if self.state == 1 and question.kind in ("val", "held"):
+            return question.answer
+        return (question.answer + 1) % 4
+
+    def learn(self, corrections):
+        self.state += 1
+        return 0.5
+
+    def snapshot(self):
+        return self.state
+
+    def restore(self, snapshot):
+        self.state = snapshot
+
+
+class TestCheckpointSelection(unittest.TestCase):
+    def _split(self, kind, n=4):
+        return [Question(f"{kind} {i}?", ["a", "b", "c", "d"], 0,
+                         "because", kind, {}, f"{kind}-{i}")
+                for i in range(n)]
+
+    def test_selection_restores_best_val_generation(self):
+        student = ScriptedStudent()
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = Memory(Path(tmp) / "memory.db")
+            result = engine.run_student(
+                student, self._split("fit"), self._split("held"),
+                [OracleTeacher()], generations=2, threshold=0.98,
+                memory=memory, val=self._split("val"))
+            memory.close()
+        self.assertEqual([g.val_accuracy for g in result.generations],
+                         [0.0, 1.0, 0.0])
+        self.assertEqual(result.selected_generation, 1)
+        self.assertEqual(result.best_val, 1.0)
+        # Final held-out is the restored gen-1 model, not gen 2's 0.0.
+        self.assertEqual(result.final_heldout, 1.0)
+        self.assertEqual(result.generations[-1].heldout_accuracy, 0.0)
+        self.assertEqual(student.state, 1)
+
+    def test_selection_disabled_keeps_last_generation(self):
+        student = ScriptedStudent()
+        with tempfile.TemporaryDirectory() as tmp:
+            memory = Memory(Path(tmp) / "memory.db")
+            result = engine.run_student(
+                student, self._split("fit"), self._split("held"),
+                [OracleTeacher()], generations=2, threshold=0.98,
+                memory=memory, val=self._split("val"),
+                checkpoint_selection=False)
+            memory.close()
+        self.assertEqual(result.selected_generation, 2)
+        self.assertEqual(result.final_heldout, 0.0)
+        self.assertEqual(student.state, 2)
+
+
+class TestSnapshots(unittest.TestCase):
+    def test_numpy_snapshot_restore_round_trip(self):
+        train, heldout = make_splits(270, 135, seed=42)
+        for architecture in ("linear", "mlp"):
+            student = NumpyStudent(
+                StudentProfile(f"test-{architecture}", learning_rate=0.5,
+                               epochs=10),
+                seed=11, architecture=architecture)
+            student.learn([(q, q.answer) for q in train[:50]])
+            snapshot = student.snapshot()
+            expected = [student.predict(q) for q in heldout]
+            # Mutate weights after snapshotting; snapshot must not move.
+            student.learn([(q, (q.answer + 1) % 4) for q in train[:50]])
+            student.restore(snapshot)
+            self.assertEqual([student.predict(q) for q in heldout], expected)
+            # Restoring twice works (snapshot not consumed/mutated).
+            student.learn([(q, (q.answer + 1) % 4) for q in train[:50]])
+            student.restore(snapshot)
+            self.assertEqual([student.predict(q) for q in heldout], expected)
+
+    def test_base_student_snapshot_is_none(self):
+        class Bare(Student):
+            profile = StudentProfile("bare")
+
+            def predict(self, question):
+                return 0
+
+            def learn(self, corrections):
+                return 0.0
+
+        bare = Bare()
+        self.assertIsNone(bare.snapshot())
+        bare.restore(None)  # no-op, must not raise
+
+    def test_hf_snapshot_restore_with_fake_model(self):
+        class FakeTensor:
+            def __init__(self, values):
+                self.values = list(values)
+
+            def detach(self):
+                return self
+
+            def clone(self):
+                return FakeTensor(self.values)
+
+            def cpu(self):
+                return self
+
+        class FakeModel:
+            def __init__(self):
+                self.state = {"w": FakeTensor([1.0, 2.0]), "meta": [1, 2]}
+
+            def state_dict(self):
+                return self.state
+
+            def load_state_dict(self, state):
+                self.state = state
+
+            def eval(self):
+                return self
+
+        student = HFStudent(StudentProfile("hf-fake"), "fake/model")
+        student._model = FakeModel()
+        student._tokenizer = object()
+        snapshot = student.snapshot()
+        # Training mutates the live weights; the snapshot must not move.
+        student._model.state["w"].values[0] = 99.0
+        student._model.state["meta"].append(3)
+        self.assertEqual(snapshot["w"].values, [1.0, 2.0])
+        self.assertEqual(snapshot["meta"], [1, 2])
+        student.restore(snapshot)
+        self.assertEqual(student._model.state["w"].values, [1.0, 2.0])
+        # Snapshot still pristine after a restore (cloned on the way in).
+        student._model.state["w"].values[0] = 7.0
+        self.assertEqual(snapshot["w"].values, [1.0, 2.0])
+
+    def test_clone_and_restore_state_dict_helpers(self):
+        state = {"a": [1, [2]], "b": 3}
+        cloned = clone_state_dict(state)
+        state["a"][1].append(99)
+        self.assertEqual(cloned, {"a": [1, [2]], "b": 3})
+
+        class FakeModel:
+            def load_state_dict(self, state):
+                self.loaded = state
+
+        model = FakeModel()
+        restore_state_dict(model, cloned)
+        self.assertEqual(model.loaded, {"a": [1, [2]], "b": 3})
+        model.loaded["a"][1].append(5)
+        self.assertEqual(cloned["a"], [1, [2]])
+
+
+class TestCliFlags(unittest.TestCase):
+    def test_recipe_flag_defaults(self):
+        args = build_parser().parse_args([])
+        self.assertEqual(args.val_fraction, 0.2)
+        self.assertEqual(args.replay_ratio, 1.0)
+        self.assertFalse(args.no_checkpoint_selection)
+
+    def test_recipe_flags_parse(self):
+        args = build_parser().parse_args(
+            ["--val-fraction", "0.25", "--replay-ratio", "0.5",
+             "--no-checkpoint-selection"])
+        self.assertEqual(args.val_fraction, 0.25)
+        self.assertEqual(args.replay_ratio, 0.5)
+        self.assertTrue(args.no_checkpoint_selection)
 
 
 if __name__ == "__main__":

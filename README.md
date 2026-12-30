@@ -4,11 +4,14 @@ Self-taught students, measured honestly.
 
 Learnit runs a teaching loop: student models answer multiple-choice
 questions, teachers vote on the questions each student got wrong, the
-student retrains **only on those teacher-corrected failures**, and
-progress is measured on a **held-out set the student never trains on**.
-Multiple students with different profiles learn side by side, every
-attempt is logged to a SQLite memory, and a leaderboard plus a
-head-to-head competition phase rank them on held-out accuracy.
+student retrains on **those teacher-corrected failures plus a replay
+sample of questions it already answers correctly**, and progress is
+measured on a **held-out set the student never trains on**. A
+validation split carved from the train pool selects which generation's
+checkpoint to keep, so a later oscillating generation cannot give back
+an earlier peak. Multiple students with different profiles learn side
+by side, every attempt is logged to a SQLite memory, and a leaderboard
+plus a head-to-head competition phase rank them on held-out accuracy.
 
 Built and maintained by Jesse.
 
@@ -18,26 +21,49 @@ Built and maintained by Jesse.
                  +-------------------+
                  |  train questions  |   (procedural tasks or your JSONL)
                  +---------+---------+
-                           |
+                           |  carved into fit + validation
+                           |  (--val-fraction, default 0.2)
    generation 0: baseline  v
-                 +-------------------+      failures only
+                 +-------------------+      fit failures only
                  | student answers   | ------------------+
                  +-------------------+                   v
                            ^                  +---------------------+
                            |                  | teachers vote       |
                  +-------------------+        | (oracle + optional  |
                  | retrain on        | <----- |  LLM teacher,       |
-                 | corrected failures|        |  letter-normalised) |
-                 +-------------------+        +---------------------+
-                           |
-                 +-------------------+      never trained on,
-                 | held-out accuracy |      never used for
-                 | (headline metric) |      early stopping either
+                 | corrections +     |        |  letter-normalised) |
+                 | replay of correct |        +---------------------+
                  +-------------------+
+                           |
+              +------------+-------------+
+              v                          v
+   +-------------------+      +-------------------+
+   | validation acc.   |      | held-out accuracy |
+   | picks the best    |      | (headline metric; |
+   | checkpoint to keep|      |  never trained on,|
+   +-------------------+      |  never selected on)|
+                              +-------------------+
 ```
 
-Early stopping uses train accuracy, so the held-out set is not used for
-model selection. Reflection is structured: each error is categorised
+The train pool is split into a **fit** split and a **validation**
+split (`--val-fraction`, default 0.2 — with `--train-size 270` that is
+fit 216 / val 54). Corrections come only from fit-split failures. Each
+generation trains on those corrections **plus replay**: a seeded sample
+of fit examples the student already answers correctly, up to
+`--replay-ratio` (default 1.0) times the correction count, shuffled
+together. Failure-only training oscillated in the measured runs below;
+replay anchors what the student already knows.
+
+**Checkpoint selection:** validation accuracy is measured at the
+baseline and after every generation, an in-memory snapshot of the
+best-validation generation is kept, and that checkpoint is restored at
+the end before the final held-out evaluation and competition. The
+leaderboard records the selected generation and best validation
+accuracy. `--no-checkpoint-selection` keeps the last generation
+instead (the old behaviour). Early stopping uses fit accuracy.
+Neither selection nor early stopping touches the held-out set.
+
+Reflection is structured: each error is categorised
 (`wrong_operation`, `off_by_one`, `sign_error`, `parity_error`,
 `sequence_step_error`, `magnitude_error`, ...) using the verified answer
 and worked solution, and stored with its rationale in the memory DB.
@@ -58,13 +84,18 @@ Outputs land in `outputs/`: `results.json`, `leaderboard.json`,
 without it; the CSV is always written).
 
 Useful flags: `--students 1-3`, `--train-size`, `--heldout-size`,
-`--threshold` (early-stop train accuracy), `--dataset PATH` (custom
-JSONL, below), `--hf-model MODEL_ID`, `--save-checkpoints` (off by
-default — no full model dump every generation).
+`--threshold` (early-stop fit accuracy), `--val-fraction` (validation
+share of the train pool, default 0.2), `--replay-ratio` (replayed
+correct examples per correction, default 1.0; 0 = failure-only),
+`--no-checkpoint-selection`, `--dataset PATH` (custom JSONL, below),
+`--hf-model MODEL_ID`, `--save-checkpoints` (off by default — no full
+model dump every generation; the selection snapshot is in memory).
 
-### Measured smoke run
+### Measured smoke run (pre-fix recipe)
 
-Real output from this code, fixed seed, oracle teacher only:
+Real output from this code **before** the replay + checkpoint-selection
+fix, fixed seed, oracle teacher only. Kept as the baseline the fix is
+measured against; results with the new recipe are pending a rerun:
 
 ```
 $ python -m learnit --seed 42 --generations 5 --train-size 270 --heldout-size 135
@@ -77,15 +108,16 @@ curie-coarse:  gen 0 heldout=0.370 -> gen 5 heldout=0.948 (best 0.970 at gen 4)
 Runtime 4.4s for the loop on a small CPU VM.
 ```
 
-Chance is 0.25. Held-out questions were never trained on; training used
-only teacher-corrected failures from the 270-question train split.
+Chance is 0.25. Held-out questions were never trained on; in that run
+training used only teacher-corrected failures from the 270-question
+train split (no fit/val carve-out, no replay, no checkpoint selection).
 
 Honest scope of that result: the NumPy students score each choice from
 engineered relation features (closeness of the choice to x+y, x-y, x*y,
 the next sequence term, parity, relative magnitude, ...), interacted
 with the task kind. They must learn *which relation each kind of
 question asks for*, starting from random weights. That proves the
-teaching loop end to end — disjoint splits, correction-only training,
+teaching loop end to end — disjoint splits, teacher-corrected training,
 held-out measurement — it does not prove language-model ability. For
 that, use the Hugging Face student below.
 
@@ -95,7 +127,8 @@ Built-in tasks are procedurally generated and verifiable, each with a
 worked solution: addition, subtraction, multiplication, arithmetic
 sequences, even / multiple-of-3, greater-than, largest, smallest.
 Train and held-out splits are deduplicated before splitting, so no
-question appears in both.
+question appears in both; the fit/validation carve-out inside the train
+pool is likewise disjoint.
 
 Bring real data as JSONL, one object per line:
 
@@ -135,9 +168,12 @@ Use `--no-llm-teacher` to ignore them explicitly.
 
 Adds a causal-LM student that answers by comparing the A/B/C/D token
 logits (not by generating text), and fine-tunes with label masking so
-loss lands only on the answer letter of teacher-corrected failures.
-Pad-token handling is explicit, imports are lazy (the core runs without
-torch), and checkpoints are saved only with `--save-checkpoints`.
+loss lands only on the answer letter — on teacher-corrected failures
+plus replayed examples it already answers correctly. Pad-token
+handling is explicit, imports are lazy (the core runs without torch),
+checkpoints are saved only with `--save-checkpoints`, and validation
+checkpoint selection keeps one in-memory CPU copy of the
+best-validation generation's weights.
 
 ```bash
 pip install -r requirements-hf.txt
@@ -193,13 +229,18 @@ with no chat template and compares A/B/C/D letter logits. The
 gain to a 0.622 peak at generation 1 came from the teaching
 loop. But later failure-only generations oscillate (gen 2 dips
 to 0.511, final 0.585): each round trains only on current
-failures, which disturbs what earlier rounds fixed. Keeping the
-generation-1 peak would need validation-based checkpoint
-selection (carved from the train split, never the held-out set),
-and replay of already-correct examples alongside corrections is
-the other obvious stabiliser. Both are future work, not
-implemented yet; so are freezing most layers or LoRA instead of
-full fine-tuning, and lower learning rate with batched training.
+failures, which disturbs what earlier rounds fixed.
+
+**Recipe fix, implemented, results pending rerun:** validation-based
+checkpoint selection (validation carved from the train split, never
+the held-out set; best-validation generation restored at the end) and
+replay of already-correct fit examples alongside corrections are now
+in the code and on by default (`--val-fraction 0.2`,
+`--replay-ratio 1.0`). Both Colab runs above predate the fix. Whether
+it actually stabilises the Qwen run is unmeasured until the rerun;
+no claim is made here yet. Freezing most layers or LoRA instead of
+full fine-tuning, and lower learning rate with batched training,
+remain future work.
 
 Read honestly, this is one seed on procedural tasks: a negative
 result at 125M, a positive-but-oscillating result at 0.5B. It
@@ -232,7 +273,7 @@ learnit/
     base.py                 common student interface + profiles
     numpy_student.py        NumPy linear/MLP students (runnable proof)
     hf_student.py           Hugging Face causal-LM student (lazy imports)
-tests/test_learnit.py       18 unit tests, stdlib unittest
+tests/test_learnit.py       30 unit tests, stdlib unittest
 ```
 
 ## Tests
@@ -241,9 +282,12 @@ tests/test_learnit.py       18 unit tests, stdlib unittest
 python -m unittest discover -s tests -v
 ```
 
-Covers split disjointness, JSONL loading/dedup, teacher voting and
-letter parsing, reflection categories, NumPy student learning,
-Hugging Face pure-logic helpers, and a full engine run.
+Covers split disjointness (including fit/val/held-out), JSONL
+loading/dedup, teacher voting and letter parsing, reflection
+categories, NumPy student learning, replay composition, checkpoint
+selection restoring the best-validation generation, snapshot/restore
+round-trips, Hugging Face pure-logic helpers, CLI recipe flags, and a
+full engine run.
 
 ## What changed from the original script
 
@@ -267,10 +311,16 @@ something.
   0.311 -> 0.207, below chance), positive but oscillating on
   Qwen2.5-0.5B-Instruct (0.296 -> peak 0.622 at gen 1, final
   0.585). Single seed, procedural tasks, plain-prompt letter-logit
-  scoring — not a general claim. Validation checkpoint selection
-  and replay are the next fixes; until they are implemented and
-  measured, later generations can give back earlier gains.
-- Failure-only training can oscillate: fixing one error class can
-  disturb another, which is why held-out accuracy is reported per
-  generation rather than only at the end.
+  scoring — not a general claim. Both runs predate the replay +
+  checkpoint-selection fix; its effect on the HF student is
+  unmeasured until the rerun.
+- Checkpoint selection is only as good as the validation split:
+  with the default carve-out it is 54 questions, so selection can
+  pick a generation that got lucky on validation. Held-out accuracy
+  is still reported per generation, and the selected generation is
+  recorded, so this stays visible rather than hidden.
+- Training on current failures can oscillate: fixing one error class
+  can disturb another. Replay and selection are meant to damp that,
+  which is why held-out accuracy is reported per generation rather
+  than only at the end.
 - No license file yet.

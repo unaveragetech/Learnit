@@ -4,13 +4,15 @@ Each choice is scored from engineered relation features between the
 choice value and the question operands (closeness to x+y, x-y, x*y,
 x+3y, parity, magnitude, ...), interacted with the task kind. The model
 must learn *which relation each kind of question asks for*; it starts
-near chance and is trained only on teacher-corrected failures from the
-train split. Held-out questions are never trained on.
+near chance and is trained on teacher-corrected fit-split failures plus
+replayed examples it already answers correctly. Held-out questions are
+never trained on; a validation split selects the checkpoint to keep.
 
 Honest scope: the features encode candidate relations, so this proves
-the teaching loop (disjoint splits, correction-only training, held-out
-measurement), not language-model ability. For real LLM self-teaching
-use the Hugging Face student in hf_student.py.
+the teaching loop (disjoint splits, teacher-corrected training with
+replay, validation checkpoint selection, held-out measurement), not
+language-model ability. For real LLM self-teaching use the Hugging
+Face student in hf_student.py.
 """
 
 from __future__ import annotations
@@ -177,6 +179,29 @@ class NumpyStudent(Student):
             if first_loss is None:
                 first_loss = epoch_loss / len(batch)
         return float(first_loss or 0.0)
+
+    def snapshot(self) -> dict:
+        """Deep copy of the weights (and RNG state) for checkpoint selection."""
+        if self.architecture == "linear":
+            weights = {"w": self.w.copy()}
+        else:
+            weights = {"w1": self.w1.copy(), "b1": self.b1.copy(),
+                       "w2": self.w2.copy(), "b2": float(self.b2)}
+        return {"architecture": self.architecture, "weights": weights,
+                "rng_state": self.rng.bit_generator.state}
+
+    def restore(self, snapshot: dict) -> None:
+        if snapshot["architecture"] != self.architecture:
+            raise ValueError("snapshot architecture does not match student")
+        weights = snapshot["weights"]
+        if self.architecture == "linear":
+            self.w = weights["w"].copy()
+        else:
+            self.w1 = weights["w1"].copy()
+            self.b1 = weights["b1"].copy()
+            self.w2 = weights["w2"].copy()
+            self.b2 = float(weights["b2"])
+        self.rng.bit_generator.state = snapshot["rng_state"]
 
     def save_checkpoint(self, path: str) -> None:
         if self.architecture == "linear":

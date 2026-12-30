@@ -38,5 +38,23 @@ class Student:
         """Train on corrections; return mean loss before the update."""
         raise NotImplementedError
 
+    def snapshot(self):
+        """Return an in-memory copy of the student's weights, or None.
+
+        Used for validation checkpoint selection: the engine keeps the
+        snapshot from the generation with the best validation accuracy
+        and restores it at the end. Returning None (the default) means
+        the student cannot be snapshotted and selection is skipped for
+        it; the engine handles that case.
+        """
+        return None
+
+    def restore(self, snapshot) -> None:
+        """Restore weights from a snapshot() taken earlier."""
+        if snapshot is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__} returned a snapshot but does not "
+                "implement restore()")
+
     def save_checkpoint(self, path: str) -> None:
         """Optional; only called when checkpointing is explicitly enabled."""

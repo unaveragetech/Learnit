@@ -4,18 +4,21 @@ Design fixes over the original script:
 - Answers are scored by comparing the A/B/C/D token logits at the next
   position, not by generating text and checking startswith().
 - Fine-tuning is label-masked: loss is computed only on the answer
-  letter token, and only on teacher-corrected failures.
+  letter token, on teacher-corrected failures plus replayed examples
+  the student already answers correctly.
 - Pad token is set explicitly (falls back to EOS) and padding side is
   handled for scoring vs training.
 - torch/transformers are imported lazily, so the core package runs
   without them. Checkpoints are saved only when explicitly requested,
-  not a full model dump every generation.
+  not a full model dump every generation. For validation checkpoint
+  selection the engine keeps one in-memory snapshot (state_dict copied
+  to CPU) of the best-validation generation and restores it at the end.
 
 This path needs torch + a GPU (or patience) and is NOT executed on the
 development VM (no torch, ~1 GiB free RAM). Its pure logic (prompt
-formatting, letter parsing, label masking, logit choice) is unit-tested
-with fakes; the model code itself is unverified here. See README for
-Colab/GPU run instructions.
+formatting, letter parsing, label masking, logit choice,
+snapshot/restore plumbing) is unit-tested with fakes; the model code
+itself is verified on Colab (see README), not here.
 """
 
 from __future__ import annotations
@@ -60,6 +63,37 @@ def choose_from_logits(logits, letter_token_ids: list[int]) -> int:
 
 def parse_answer_text(text: str) -> int | None:
     return parse_letter(text)
+
+
+def clone_state_dict(state: dict) -> dict:
+    """Deep-copy a state_dict, moving tensors to CPU.
+
+    Tensor-like values (anything with detach/clone/cpu) are cloned so
+    later training cannot mutate the snapshot; other values are
+    deep-copied. No torch import needed, so this is unit-testable with
+    fakes on a machine without torch.
+    """
+    import copy
+
+    cloned = {}
+    for key, value in state.items():
+        if hasattr(value, "detach") and hasattr(value, "clone"):
+            tensor = value.detach().clone()
+            cloned[key] = tensor.cpu() if hasattr(tensor, "cpu") else tensor
+        else:
+            cloned[key] = copy.deepcopy(value)
+    return cloned
+
+
+def restore_state_dict(model, state: dict) -> None:
+    """Load a cloned state_dict back into a model.
+
+    ``load_state_dict`` copies values into the model's existing
+    parameters, so CPU snapshot tensors restore correctly into a model
+    living on GPU. The state is cloned again on the way in so the
+    snapshot stays pristine if it is ever restored twice.
+    """
+    model.load_state_dict(clone_state_dict(state))
 
 
 class HFStudent(Student):
@@ -137,6 +171,23 @@ class HFStudent(Student):
                 steps += 1
         model.eval()
         return total_loss / steps if steps else 0.0
+
+    def snapshot(self) -> dict:
+        """CPU copy of the model weights for checkpoint selection.
+
+        One snapshot of a 0.5B model is roughly 1-2 GB of host RAM
+        depending on dtype; the engine keeps only the best-validation
+        one and drops the previous snapshot when a better generation
+        replaces it.
+        """
+        model, _ = self._load()
+        return clone_state_dict(model.state_dict())
+
+    def restore(self, snapshot: dict) -> None:
+        model, _ = self._load()
+        restore_state_dict(model, snapshot)
+        if hasattr(model, "eval"):
+            model.eval()
 
     def save_checkpoint(self, path: str) -> None:
         model, tokenizer = self._load()
