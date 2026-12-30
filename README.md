@@ -151,13 +151,17 @@ GPU runtime, and run the same command with a model that fits your GPU.
 Start small (125M-1B) — the loop fine-tunes on failures every
 generation, so model size is paid for repeatedly.
 
-Status: this path has now been **executed end to end on Colab**
-(Tesla T4, torch 2.14.1+cu130, transformers 5.24.1, commit `964e50b`,
-seed 42, train 270 / held-out 135, 3 generations, oracle teacher,
-197s runtime) — and, honestly, **it did not learn**:
+Status: this path has been **executed end to end on Colab twice**
+(Tesla T4, torch 2.14.1+cu130, transformers 5.24.1, seed 42,
+train 270 / held-out 135, 3 generations, oracle teacher). The two
+runs used identical config; only the base model changed. Chance
+is 0.25, and the NumPy student in both runs went
+0.222 -> 0.978 held-out (gen 1, early-stopped).
+
+Run 1 — `EleutherAI/gpt-neo-125M` (commit `964e50b`, 197s):
+**did not learn.**
 
 ```
-ada-linear:   held-out 0.222 -> 0.978 (gen 1, early-stopped)
 hf-student (EleutherAI/gpt-neo-125M):
   held-out accuracy  gen 0: 0.311  gen 1: 0.215  gen 2: 0.311  gen 3: 0.207
   train accuracy     gen 0: 0.241  gen 1: 0.311  gen 2: 0.244  gen 3: 0.674
@@ -166,18 +170,41 @@ hf-student (EleutherAI/gpt-neo-125M):
 competition: ada-linear vs hf-student 105-1 (both correct 27, neither 2)
 ```
 
-Chance is 0.25. Held-out accuracy ended below both its own baseline
-and chance while train accuracy rose to 0.674: failure-only full
-fine-tuning on this setup overfits the corrections and forgets,
-rather than generalising. The loop, measurement, and training code
-all ran; the learning claim for the HF student is not supported by
-this run.
+Held-out accuracy ended below both its own baseline and chance
+while train accuracy rose to 0.674: failure-only full fine-tuning
+of a 125M base on this setup overfits the corrections and
+forgets, rather than generalising.
 
-Fix candidates, as future work (none implemented yet): replay of
-already-correct examples alongside corrections; freezing most layers
-or LoRA instead of full fine-tuning; lower learning rate with batched
-training; validation-based checkpoint selection (carved from the
-train split, never the held-out set); a stronger base model.
+Run 2 — `Qwen/Qwen2.5-0.5B-Instruct` (commit `7a1604d`, 343s):
+**learned, then oscillated.**
+
+```
+hf-student (Qwen/Qwen2.5-0.5B-Instruct):
+  held-out accuracy  gen 0: 0.296  gen 1: 0.622  gen 2: 0.511  gen 3: 0.585
+  train accuracy     gen 0: 0.263  gen 1: 0.807  gen 2: 0.607  gen 3: 0.863
+  corrections        199 / 52 / 106 per generation
+  training loss      0.859 / 0.552 / 0.267
+competition: ada-linear vs hf-student 53-0 (both correct 79, neither 3)
+```
+
+Note the baseline: 0.296 held-out is near chance even though the
+model is instruction-tuned, because scoring uses a plain prompt
+with no chat template and compares A/B/C/D letter logits. The
+gain to a 0.622 peak at generation 1 came from the teaching
+loop. But later failure-only generations oscillate (gen 2 dips
+to 0.511, final 0.585): each round trains only on current
+failures, which disturbs what earlier rounds fixed. Keeping the
+generation-1 peak would need validation-based checkpoint
+selection (carved from the train split, never the held-out set),
+and replay of already-correct examples alongside corrections is
+the other obvious stabiliser. Both are future work, not
+implemented yet; so are freezing most layers or LoRA instead of
+full fine-tuning, and lower learning rate with batched training.
+
+Read honestly, this is one seed on procedural tasks: a negative
+result at 125M, a positive-but-oscillating result at 0.5B. It
+shows the loop can teach a capable-enough base model; it is not
+a general claim about LLM self-teaching.
 
 ## Students and profiles
 
@@ -235,11 +262,14 @@ something.
   need real data via `--dataset`.
 - NumPy students use engineered features (see above); they validate
   the loop, not LLM learning.
-- The HF student path runs end to end (verified on Colab, see above)
-  but did not learn in that run: held-out accuracy fell below chance
-  while train accuracy rose. Fix candidates are listed above; until
-  one is implemented and measured, treat HF results as a negative
-  result, not a capability.
+- The HF student path runs end to end (verified on Colab, see
+  above), with split results: negative on gpt-neo-125M (held-out
+  0.311 -> 0.207, below chance), positive but oscillating on
+  Qwen2.5-0.5B-Instruct (0.296 -> peak 0.622 at gen 1, final
+  0.585). Single seed, procedural tasks, plain-prompt letter-logit
+  scoring — not a general claim. Validation checkpoint selection
+  and replay are the next fixes; until they are implemented and
+  measured, later generations can give back earlier gains.
 - Failure-only training can oscillate: fixing one error class can
   disturb another, which is why held-out accuracy is reported per
   generation rather than only at the end.
