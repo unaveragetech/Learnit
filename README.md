@@ -95,7 +95,8 @@ model dump every generation; the selection snapshot is in memory).
 
 Real output from this code **before** the replay + checkpoint-selection
 fix, fixed seed, oracle teacher only. Kept as the baseline the fix is
-measured against; results with the new recipe are pending a rerun:
+measured against; new-recipe results follow below and in the HF
+section:
 
 ```
 $ python -m learnit --seed 42 --generations 5 --train-size 270 --heldout-size 135
@@ -111,6 +112,12 @@ Runtime 4.4s for the loop on a small CPU VM.
 Chance is 0.25. Held-out questions were never trained on; in that run
 training used only teacher-corrected failures from the 270-question
 train split (no fit/val carve-out, no replay, no checkpoint selection).
+
+With the new recipe (replay + validation checkpoint selection), a
+local NumPy run finished at held-out 0.978 (ada-linear), 0.993
+(babbage-mlp) and 0.970 (curie-coarse), all three selected at
+generation 1 — no oscillation to ride out, unlike curie-coarse's
+pre-fix five-generation path above.
 
 Honest scope of that result: the NumPy students score each choice from
 engineered relation features (closeness of the choice to x+y, x-y, x*y,
@@ -187,12 +194,14 @@ GPU runtime, and run the same command with a model that fits your GPU.
 Start small (125M-1B) — the loop fine-tunes on failures every
 generation, so model size is paid for repeatedly.
 
-Status: this path has been **executed end to end on Colab twice**
-(Tesla T4, torch 2.14.1+cu130, transformers 5.24.1, seed 42,
-train 270 / held-out 135, 3 generations, oracle teacher). The two
-runs used identical config; only the base model changed. Chance
-is 0.25, and the NumPy student in both runs went
-0.222 -> 0.978 held-out (gen 1, early-stopped).
+Status: this path has been **executed end to end on Colab three
+times** (Tesla T4, torch 2.14.1+cu130, transformers 5.24.1, seed 42,
+train pool 270 / held-out 135, 3 generations, oracle teacher).
+Runs 1 and 2 used identical pre-fix config; only the base model
+changed. Run 3 kept run 2's model and turned on the recipe fix
+(replay + checkpoint selection), which carves the train pool into
+fit 216 / validation 54. Chance is 0.25, and the NumPy student in
+all three runs went 0.222 -> 0.978 held-out (selected gen 1).
 
 Run 1 — `EleutherAI/gpt-neo-125M` (commit `964e50b`, 197s):
 **did not learn.**
@@ -231,21 +240,51 @@ loop. But later failure-only generations oscillate (gen 2 dips
 to 0.511, final 0.585): each round trains only on current
 failures, which disturbs what earlier rounds fixed.
 
-**Recipe fix, implemented, results pending rerun:** validation-based
-checkpoint selection (validation carved from the train split, never
-the held-out set; best-validation generation restored at the end) and
-replay of already-correct fit examples alongside corrections are now
-in the code and on by default (`--val-fraction 0.2`,
-`--replay-ratio 1.0`). Both Colab runs above predate the fix. Whether
-it actually stabilises the Qwen run is unmeasured until the rerun;
-no claim is made here yet. Freezing most layers or LoRA instead of
-full fine-tuning, and lower learning rate with batched training,
-remain future work.
+Run 3 — `Qwen/Qwen2.5-0.5B-Instruct` with the recipe fix
+(commit `b87d95d`, 323s): **learned further, and stayed there.**
+Replay of already-correct fit examples alongside corrections
+(`--replay-ratio 1.0`) and validation-based checkpoint selection
+(validation carved from the train pool, never the held-out set;
+best-validation generation restored at the end) are on by default.
+
+```
+hf-student (Qwen/Qwen2.5-0.5B-Instruct, replay + selection):
+  gen 0: fit=0.264 val=0.259 heldout=0.296 corrections=0   replay=0
+  gen 1: fit=0.972 val=0.759 heldout=0.733 corrections=159 replay=57 loss=0.766
+  gen 2: fit=0.898 val=0.704 heldout=0.681 corrections=6   replay=6  loss=0.014
+  gen 3: fit=0.958 val=0.741 heldout=0.763 corrections=22  replay=22 loss=0.011
+  selected generation 1 (best val=0.759) -> final heldout=0.733
+  best heldout observed 0.763 at gen 3
+competition: ada-linear vs hf-student 35-2 (both correct 97, neither 1)
+```
+
+Final held-out 0.733, against run 2's peak 0.622 and final 0.585
+on the same seed and pool sizes. Replay is the big win: fit
+accuracy hit 0.972 after one generation and corrections collapsed
+159 -> 6 -> 22, instead of run 2's recurring 199 / 52 / 106 —
+anchoring what the student already knows stops each round from
+disturbing the last. Note the fit set here is smaller (216 of the
+270 pool, the rest held back as validation), so run 3 learned
+from fewer training questions than runs 1-2 and still finished
+higher.
+
+Checkpoint selection's role is narrower, and this run shows its
+cost as well as its point. Selection picked generation 1
+(val 0.759) over generation 3 (val 0.741), even though gen 3 had
+the best held-out accuracy (0.763): with only 54 validation
+questions, val is noisy, and selection cost about 0.03 held-out
+here. That is the honest trade — selection protects against
+regression (run 2 would have kept its 0.622 peak instead of
+ending at 0.585), it does not find the held-out optimum, and
+held-out accuracy was never used for selection. Freezing most
+layers or LoRA instead of full fine-tuning, and lower learning
+rate with batched training, remain future work.
 
 Read honestly, this is one seed on procedural tasks: a negative
-result at 125M, a positive-but-oscillating result at 0.5B. It
-shows the loop can teach a capable-enough base model; it is not
-a general claim about LLM self-teaching.
+result at 125M, a positive-but-oscillating result at 0.5B, and a
+better, stable result at 0.5B once replay and selection are on.
+It shows the loop can teach a capable-enough base model; it is
+not a general claim about LLM self-teaching.
 
 ## Students and profiles
 
@@ -307,20 +346,24 @@ something.
 - NumPy students use engineered features (see above); they validate
   the loop, not LLM learning.
 - The HF student path runs end to end (verified on Colab, see
-  above), with split results: negative on gpt-neo-125M (held-out
-  0.311 -> 0.207, below chance), positive but oscillating on
-  Qwen2.5-0.5B-Instruct (0.296 -> peak 0.622 at gen 1, final
-  0.585). Single seed, procedural tasks, plain-prompt letter-logit
-  scoring — not a general claim. Both runs predate the replay +
-  checkpoint-selection fix; its effect on the HF student is
-  unmeasured until the rerun.
+  above), with split results across three runs: negative on
+  gpt-neo-125M (held-out 0.311 -> 0.207, below chance), positive
+  but oscillating on Qwen2.5-0.5B-Instruct pre-fix (0.296 -> peak
+  0.622 at gen 1, final 0.585), and better with replay +
+  checkpoint selection on the same model (final 0.733, best
+  observed 0.763, from a smaller 216-question fit set). Single
+  seed, procedural tasks, plain-prompt letter-logit scoring — not
+  a general claim.
 - Checkpoint selection is only as good as the validation split:
   with the default carve-out it is 54 questions, so selection can
-  pick a generation that got lucky on validation. Held-out accuracy
-  is still reported per generation, and the selected generation is
-  recorded, so this stays visible rather than hidden.
-- Training on current failures can oscillate: fixing one error class
-  can disturb another. Replay and selection are meant to damp that,
+  pick a generation that got lucky on validation — in run 3 it
+  picked gen 1 (val 0.759, held-out 0.733) over gen 3 (val 0.741,
+  held-out 0.763), costing about 0.03. Selection is regression
+  insurance, not an optimiser. Held-out accuracy is still reported
+  per generation, and the selected generation is recorded, so this
+  stays visible rather than hidden.
+- Training on current failures alone oscillates: fixing one error
+  class can disturb another (run 2). Replay damped that in run 3,
   which is why held-out accuracy is reported per generation rather
   than only at the end.
 - No license file yet.
