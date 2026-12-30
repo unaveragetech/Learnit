@@ -151,11 +151,33 @@ GPU runtime, and run the same command with a model that fits your GPU.
 Start small (125M-1B) — the loop fine-tunes on failures every
 generation, so model size is paid for repeatedly.
 
-Status: this path is **unverified on the development VM** (no torch,
-~1 GiB free RAM). Its pure logic — prompt formatting, letter parsing,
-label masking, logit choice — is unit-tested with fakes; the model
-training code itself has not been executed here. Treat first runs as a
-smoke test and watch the held-out numbers before trusting them.
+Status: this path has now been **executed end to end on Colab**
+(Tesla T4, torch 2.14.1+cu130, transformers 5.24.1, commit `964e50b`,
+seed 42, train 270 / held-out 135, 3 generations, oracle teacher,
+197s runtime) — and, honestly, **it did not learn**:
+
+```
+ada-linear:   held-out 0.222 -> 0.978 (gen 1, early-stopped)
+hf-student (EleutherAI/gpt-neo-125M):
+  held-out accuracy  gen 0: 0.311  gen 1: 0.215  gen 2: 0.311  gen 3: 0.207
+  train accuracy     gen 0: 0.241  gen 1: 0.311  gen 2: 0.244  gen 3: 0.674
+  corrections        205 / 186 / 204 per generation
+  training loss      1.194 / 1.177 / 0.925
+competition: ada-linear vs hf-student 105-1 (both correct 27, neither 2)
+```
+
+Chance is 0.25. Held-out accuracy ended below both its own baseline
+and chance while train accuracy rose to 0.674: failure-only full
+fine-tuning on this setup overfits the corrections and forgets,
+rather than generalising. The loop, measurement, and training code
+all ran; the learning claim for the HF student is not supported by
+this run.
+
+Fix candidates, as future work (none implemented yet): replay of
+already-correct examples alongside corrections; freezing most layers
+or LoRA instead of full fine-tuning; lower learning rate with batched
+training; validation-based checkpoint selection (carved from the
+train split, never the held-out set); a stronger base model.
 
 ## Students and profiles
 
@@ -213,7 +235,11 @@ something.
   need real data via `--dataset`.
 - NumPy students use engineered features (see above); they validate
   the loop, not LLM learning.
-- The HF student path is unverified on the development VM (see above).
+- The HF student path runs end to end (verified on Colab, see above)
+  but did not learn in that run: held-out accuracy fell below chance
+  while train accuracy rose. Fix candidates are listed above; until
+  one is implemented and measured, treat HF results as a negative
+  result, not a capability.
 - Failure-only training can oscillate: fixing one error class can
   disturb another, which is why held-out accuracy is reported per
   generation rather than only at the end.
